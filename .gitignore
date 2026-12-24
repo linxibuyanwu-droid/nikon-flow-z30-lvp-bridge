@@ -1,0 +1,16 @@
+# 构建输出与备份（不上传固件或合成 WL.PATCH 二进制）
+output/
+*.PATCH
+*.patch
+*.PATCH.bak
+*.bak
+*.BIN
+*.bin
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+
+# 临时文件
+*.tmp
+*.log
