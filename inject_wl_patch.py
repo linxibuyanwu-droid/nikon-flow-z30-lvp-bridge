@@ -182,7 +182,11 @@ def inspect_patch_file(path: Path) -> dict:
         info['valid'] = True
         info['resident_id'] = parsed['resident_id']
         info['link_base'] = parsed['link_base']
-        info['already_injected'] = lvp_ptp.MARKER_ASCII in parsed['sections'][0][2]
+        info['already_injected'] = lvp_ptp.DELETE_MARKER_ASCII in parsed['sections'][0][2]
+        info['legacy_lvp_only'] = (
+            lvp_ptp.MARKER_ASCII in parsed['sections'][0][2]
+            and lvp_ptp.DELETE_MARKER_ASCII not in parsed['sections'][0][2]
+        )
     except Exception as exc:
         info['error'] = str(exc)
     return info
@@ -212,8 +216,9 @@ def inject_bytes(
             )
 
     old_tail = sections[0][2]
-    if lvp_ptp.MARKER_ASCII in old_tail:
-        raise AlreadyInjectedError('该 WL.PATCH 已包含实况读取补丁 (NFLOWLVP1)，无需重复注入。')
+    if lvp_ptp.DELETE_MARKER_ASCII in old_tail:
+        raise AlreadyInjectedError('该 WL.PATCH 已包含实况读写删补丁 (NFLOWLVP1 / NFLOWLVPDEL1)，无需重复注入。')
+    upgraded_from_legacy = lvp_ptp.MARKER_ASCII in old_tail
 
     # Validate existing RELOCS and INIT before modifying anything
     old_relocs_payload = b''
@@ -279,6 +284,7 @@ def inject_bytes(
     assert reparsed['link_base'] == link_base
     assert reparsed['sections'][0][2][:len(old_tail)] == old_tail
     assert lvp_ptp.MARKER_ASCII in reparsed['sections'][0][2][aligned_len:]
+    assert lvp_ptp.DELETE_MARKER_ASCII in reparsed['sections'][0][2][aligned_len:]
     assert rep_map[SEC_RELOCS][1][:len(old_relocs_payload)] == old_relocs_payload
     assert rep_map[SEC_EDITS][1] == old_edits_payload
     assert rep_map[SEC_INIT][1][:len(old_init_payload)] == old_init_payload
@@ -316,6 +322,8 @@ def inject_bytes(
         resident_id=f'{resident_id:#010x}',
         link_base=f'{link_base:#010x}',
         marker=lvp['marker'],
+        delete_marker=lvp['info']['delete_marker'],
+        upgraded_from_legacy=upgraded_from_legacy,
         input_bytes=len(patch_bytes),
         input_sha256=hashlib.sha256(patch_bytes).hexdigest(),
         output_bytes=len(new_blob),
@@ -724,7 +732,9 @@ def _write_separate_output(
 
     markers = report['marker']
     if lvp_ptp.ASSET_MARKER_ASCII in new_blob:
-        markers = f'{markers} + {lvp_ptp.ASSET_MARKER_ASCII.decode("ascii")} (flags={lvp_ptp.LVP_FLAGS})'
+        markers = f'{markers} + {lvp_ptp.ASSET_MARKER_ASCII.decode("ascii")}'
+    if lvp_ptp.DELETE_MARKER_ASCII in new_blob:
+        markers = f'{markers} + {lvp_ptp.DELETE_MARKER_ASCII.decode("ascii")} (flags={lvp_ptp.LVP_FLAGS})'
     print(f'[OK] 打包注入完成（原文件未修改）: {out_patch}')
     if bak_path is not None:
         print(f'     旧输出已备份: {bak_path}')
