@@ -5,11 +5,11 @@
 - **不修改** `wonder-lantern-z30` 上游仓库（保持 `git status` 干净）
 - **不修改** `EG209020.BIN` / `EG209020.json`，无需重刷机身固件
 - **不修改** `live_photo.c` 或 `live_photo_payload.py`
-- 仅在 `WL.PATCH` 尾部叠加 `lvp_ptp`（免 `WL.DEV`、严格白名单：`0x9FA0..0x9FA2` 只读实况照片、`0x9FA3..0x9FA7` 白名单 LUT/NP3/快门音列表与 `.TMP` 原子写入），通过 `DEBUG_STATE_CELL (0xC1832D40) + 0x60 (S_EXT_HANDLER)` 链式透传 `prev_ext_handler`，与作者未来任何新功能或 Core API (`0x9FFA`) 并行共存。
+- 仅在 `WL.PATCH` 尾部叠加 `lvp_ptp`（免 `WL.DEV`、严格白名单：`0x9FA0..0x9FA2` 实况照片读写探测、`0x9FA9` 实况照片白名单删除、`0x9FA3..0x9FA8` 白名单 LUT/NP3/快门音列表、`.TMP` 原子写入与耗时统计），通过 `DEBUG_STATE_CELL (0xC1832D40) + 0x60 (S_EXT_HANDLER)` 链式透传 `prev_ext_handler`，与作者未来任何新功能或 Core API (`0x9FFA`) 并行共存。
 
 ## 目录结构
 
-- `lvp_ptp.py`：ARMv7 Thumb-2 汇编扩展（`0x9FA0 LvpCaps`、`0x9FA1 ReadLvp`、`0x9FA2 ProbeLvp`、`0x9FA3 AssetList`、`0x9FA4 AssetBeginWrite`、`0x9FA5 AssetWriteChunk`、`0x9FA6 AssetCommitWrite`、`0x9FA7 AssetAbortWrite`，末尾附 `NFLOWASSET1` 与 `NFLOWLVP1` 幂等标记；支持独立无源码汇编）
+- `lvp_ptp.py`：ARMv7 Thumb-2 汇编扩展（`0x9FA0 LvpCaps`、`0x9FA1 ReadLvp`、`0x9FA2 ProbeLvp`、`0x9FA3 AssetList`、`0x9FA4 AssetBeginWrite`、`0x9FA5 AssetWriteChunk`、`0x9FA6 AssetCommitWrite`、`0x9FA7 AssetAbortWrite`、`0x9FA8 AssetWriteStats`、`0x9FA9 DeleteLvp`，末尾附 `NFLOWLVPDEL1`、`NFLOWASSET1` 与 `NFLOWLVP1` 幂等标记；支持独立无源码汇编）
 - **`inject_wl_patch.py` + `inject_patch.bat`（主推，零源码依赖）**：直接把作者 GUI 生成的任意 `WL.PATCH` 无损追加 `lvp_ptp` 并重算 CRC32
 - `apply_and_build.py` + `build_patch.ps1`（备选）：从 `wonder-lantern-z30` 源码树执行 preflight 自检并叠加构建
 - `tests/test_lvp_ptp_unicorn.py`：Unicorn 2.1.4 离线 12 场景仿真测试（含成品 `WL.PATCH` 无损注入往返、自动找卡 mock、文件管理器选文件/双模式菜单与 `0x9FA3..0x9FA7` 原子写入/异常回滚校验）
@@ -30,9 +30,10 @@ A:\DCIM\<folder>\LVP_<num>.JPG
 
 | Opcode | 名称 | 参数 (u32 LE) | 数据阶段 (camera → host, LE) | 响应码 |
 | --- | --- | --- | --- | --- |
-| `0x9FA0` | `LvpCaps` | 无 | 16 B：`{magic=0x3150564C("LVP1"), version=1, flags=3, max_chunk=DATA_CAPACITY()}`（`bit 0`=LVP 只读，`bit 1`=预设/快门音列表与原子写入） | `0x2001` / `0x2007` / `0x2002` |
+| `0x9FA0` | `LvpCaps` | 无 | 16 B：`{magic=0x3150564C("LVP1"), version=1, flags=7, max_chunk}`（`bit 0`=LVP 读取/探测，`bit 1`=预设/快门音列表与原子写入，`bit 2`=LVP 白名单删除；`>=512 KiB` 按 `512 KiB` 对齐，原厂 `0x1FFFF8 → 0x180000`） | `0x2001` / `0x2007` / `0x2002` |
 | `0x9FA1` | `ReadLvp` | `(folder_le0, folder_le1, num, offset, max_len)` | 最多 `min(max_len, DATA_CAPACITY(), remaining)` 字节原始文件切片；`offset >= size` 返回 0 B | `0x2001` / `0x2002` / `0x2007` / `0x201D` |
 | `0x9FA2` | `ProbeLvp` | `(folder_le0, folder_le1, start_num, count)`（`1..64`） | `{u32 found_count, {u32 num, u32 size} * found_count}` | `0x2001` / `0x2002` / `0x2007` / `0x201D` |
+| `0x9FA9` | `DeleteLvp` | `(folder_le0, folder_le1, num)` | 无（仅白名单 `LVP_nnnn.JPG`：先只读 `FS_OPEN` 确认存在，关闭后调 `FILE_DELETE`，再只读 `FS_OPEN` 确认已移除） | `0x2001` / `0x2009`（不存在）/ `0x2002`（仍在卡上或失败）/ `0x201D` |
 
 ### 2. 白名单预设与快门音列表/原子写入（`0x9FA3..0x9FA7`，`flags & 0x02`）
 
@@ -66,7 +67,7 @@ A:\DCIM\<folder>\LVP_<num>.JPG
 ### A1. 双击选择模式（支持免插拔 SD 卡）
 直接**双击 `inject_patch.bat`**，按提示选择：
 - **`[1]` 自动检测已插 SD 卡/U 盘（`--auto-sd`）**：仅扫描 Windows 可移动驱动器（`DRIVE_REMOVABLE`，严格跳过固定硬盘与系统盘 `C:`），查找 `Z30\WL.PATCH`（兼查同目录 FAT32 短名 `WL.PAT`）；单卡直接展示详情、多卡编号选择；输入 **`Y`** 后自动备份为 `.bak`、校验 CRC-32 与 `card.parse()` 并原子替换。
-- **`[2]` 打开文件管理器手动选择本地 `WL.PATCH`（`--pick`）**：无需拔 SD 卡，弹出系统文件选择框选定作者生成的 `WL.PATCH` 后，**不修改原文件**，直接打包输出至 `E:\Antigravity_Workspace\projects\nikonflow-lvp-bridge\output\Z30\WL.PATCH`（附 `inject-report.json` 与 `SHA256SUMS.txt`；若旧输出已存在会先询问 `Y/N` 并备份 `.bak`）；随后传到手机用 NikonFlow 设置页「更新相机 WL.PATCH」无线推送即可。
+- **`[2]` 打开文件管理器手动选择本地 `WL.PATCH`（`--pick`）**：无需拔 SD 卡，弹出系统文件选择框选定作者生成的 `WL.PATCH` 后，**不修改原文件**，直接打包输出至 `<repo>\output\Z30\WL.PATCH`（附 `inject-report.json` 与 `SHA256SUMS.txt`；若旧输出已存在会先询问 `Y/N` 并备份 `.bak`）；随后传到手机用 NikonFlow 设置页「更新相机 WL.PATCH」无线推送即可。
 
 ### A2. 拖拽任意 `WL.PATCH` 到图标上
 1. 直接将作者 `WonderLanternZ30.exe` 输出的新 `WL.PATCH` 文件拖拽到 **`inject_patch.bat`** 图标上；
@@ -76,39 +77,39 @@ A:\DCIM\<folder>\LVP_<num>.JPG
 
 ```powershell
 # 交互式模式选择（1=自动找卡，2=文件管理器选文件）
-python E:\Antigravity_Workspace\projects\nikonflow-lvp-bridge\inject_wl_patch.py --interactive --verify-repo "E:\Antigravity_Workspace\projects\wonder-lantern-z30"
+python <repo>\inject_wl_patch.py --interactive --verify-repo "<wonder-lantern-z30>"
 
 # 直接打开文件管理器选择 WL.PATCH（输出到本项目 output\Z30\WL.PATCH）
-python E:\Antigravity_Workspace\projects\nikonflow-lvp-bridge\inject_wl_patch.py --pick --verify-repo "E:\Antigravity_Workspace\projects\wonder-lantern-z30"
+python <repo>\inject_wl_patch.py --pick --verify-repo "<wonder-lantern-z30>"
 
 # 自动找卡（仅预演不写入）
-python E:\Antigravity_Workspace\projects\nikonflow-lvp-bridge\inject_wl_patch.py --auto-sd --dry-run
+python <repo>\inject_wl_patch.py --auto-sd --dry-run
 
 # 自动找卡（交互确认 + 备份 + 原子替换）
-python E:\Antigravity_Workspace\projects\nikonflow-lvp-bridge\inject_wl_patch.py --auto-sd --verify-repo "E:\Antigravity_Workspace\projects\wonder-lantern-z30"
+python <repo>\inject_wl_patch.py --auto-sd --verify-repo "<wonder-lantern-z30>"
 
 # 指定输入并输出到本项目 output\ 目录（不修改原文件）
-python E:\Antigravity_Workspace\projects\nikonflow-lvp-bridge\inject_wl_patch.py `
+python <repo>\inject_wl_patch.py `
   "路径\到\作者新出的\WL.PATCH" `
-  --out-dir "E:\Antigravity_Workspace\projects\nikonflow-lvp-bridge\output" `
-  --verify-repo "E:\Antigravity_Workspace\projects\wonder-lantern-z30" `
+  --out-dir "<repo>\output" `
+  --verify-repo "<wonder-lantern-z30>" `
   --overwrite
 ```
 
 ## 方式 B（备选）：从源码树一键重打 `WL.PATCH`
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File E:\Antigravity_Workspace\projects\nikonflow-lvp-bridge\build_patch.ps1 -OverwritePatch
+powershell -ExecutionPolicy Bypass -File <repo>\build_patch.ps1 -OverwritePatch
 ```
 
 若上游目录或输出目录变化，可显式传参：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File E:\Antigravity_Workspace\projects\nikonflow-lvp-bridge\build_patch.ps1 `
-  -Repo "E:\Antigravity_Workspace\projects\wonder-lantern-z30" `
-  -Source "F:\Users\April\Downloads\Z_30_0120.bin" `
-  -EgDir "F:\Users\April\Desktop\APP\WonderLanternZ30\WonderLanternZ30-windows-x64 (3)\WonderLanternZ30\output\card" `
-  -Out "E:\Antigravity_Workspace\projects\nikonflow-lvp-bridge\output" `
+powershell -ExecutionPolicy Bypass -File <repo>\build_patch.ps1 `
+  -Repo "<wonder-lantern-z30>" `
+  -Source "<path>\Z_30_0120.bin" `
+  -EgDir "<path>\WonderLanternZ30\output\card" `
+  -Out "<repo>\output" `
   -OverwritePatch
 ```
 
@@ -117,13 +118,13 @@ powershell -ExecutionPolicy Bypass -File E:\Antigravity_Workspace\projects\nikon
 ## 离线仿真测试
 
 ```powershell
-python E:\Antigravity_Workspace\projects\nikonflow-lvp-bridge\tests\test_lvp_ptp_unicorn.py
+python <repo>\tests\test_lvp_ptp_unicorn.py
 ```
 
 ## 放入 SD 卡与安全回退
 
 1. 备份 SD 卡原有 `Z30\WL.PATCH`（若存在 `Z30\WL.PAT` 也一并备份）。
-2. 将 `E:\Antigravity_Workspace\projects\nikonflow-lvp-bridge\output\Z30\WL.PATCH` 复制到 SD 卡 `Z30\WL.PATCH`（若 SD 卡是 FAT32，建议加 `-Fat32Compat` 参数同时生成相同内容的 `Z30\WL.PAT`）。
+2. 将 `<repo>\output\Z30\WL.PATCH` 复制到 SD 卡 `Z30\WL.PATCH`（若 SD 卡是 FAT32，建议加 `-Fat32Compat` 参数同时生成相同内容的 `Z30\WL.PAT`）。
 3. **不要**替换或重刷 `EG209020.BIN`。
 4. 开机后检查 `Z30\WL.LOG`，首行必须包含 `WL.PATCH S=01`。
 5. **应急回退（`WL.SKIP`）**：若出现任何异常，在 SD 卡 `Z30\` 目录创建空文件 `WL.SKIP` 即可跳过补丁加载并回到原厂状态（`WL.LOG` 记录 `S=0F`）；随后删回备份的旧 `WL.PATCH` 并删除 `WL.SKIP` 即可恢复。
