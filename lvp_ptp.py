@@ -87,6 +87,7 @@ RESPOND = 0x1045AEB4        # (cmd, resp_code, 0, 0, 0) [5th arg on stack]
 OK = 0x2001
 GENERAL_ERROR = 0x2002
 INCOMPLETE = 0x2007
+INVALID_OBJECT_HANDLE = 0x2009
 INVALID_PARAMETER = 0x201D
 
 # Custom LVP & whitelisted asset bridge opcodes
@@ -99,6 +100,7 @@ OP_ASSET_CHUNK = 0x9FA5
 OP_ASSET_COMMIT = 0x9FA6
 OP_ASSET_ABORT = 0x9FA7
 OP_ASSET_STATS = 0x9FA8
+OP_LVP_DELETE = 0x9FA9
 
 MS_CLOCK = 0xC18EB098
 ASSET_STATS_MAGIC = 0x31545341  # "AST1" LE
@@ -123,7 +125,7 @@ AS_CHUNKS, AS_TOTAL_MS, AS_STAT_BYTES = 0x6C, 0x70, 0x74
 
 LVP_MAGIC = 0x3150564C  # "LVP1" little-endian
 LVP_VERSION = 1
-LVP_FLAGS = 3  # bit 0: read-only LVP; bit 1: whitelisted asset list & atomic write
+LVP_FLAGS = 7  # bit 0: read-only LVP; bit 1: whitelisted asset list & atomic write; bit 2: whitelisted LVP delete
 MAX_FILE_NUM = 9999
 MAX_PROBE_COUNT = 64
 
@@ -132,6 +134,8 @@ MARKER_ASCII = b'NFLOWLVP1'
 MARKER_BYTES = MARKER_ASCII + b'\x00\x00\x00'  # 12 bytes, word aligned
 ASSET_MARKER_ASCII = b'NFLOWASSET1'
 ASSET_MARKER_BYTES = ASSET_MARKER_ASCII + b'\x00'  # 12 bytes, word aligned
+DELETE_MARKER_ASCII = b'NFLOWLVPDEL1'
+DELETE_MARKER_BYTES = DELETE_MARKER_ASCII  # 12 bytes, word aligned
 
 # Whitelisted asset paths (all atomic .TMP in same folder -> delete -> rename)
 LUT_PATHS = tuple(f'A:\\Z30\\LUT\\LUT{i:02d}.YF4' for i in range(1, 17))
@@ -161,11 +165,12 @@ SIZES = dict(
     asset_state=ASSET_STATE_BYTES,
     asset_hdr_buf=128,
     init=160,
-    ext_handler=224,
+    ext_handler=256,
     validate_path=240,
     op_caps=192,
     op_read=448,
     op_probe=384,
+    op_delete=256,
     crc_update=768,
     asset_resolve=256,
     asset_close_tmp=128,
@@ -319,6 +324,8 @@ def _emit(alloc, put, asm_fn) -> tuple[int, dict]:
     rec_acommit = alloc(struct.pack('<7I', OP_ASSET_COMMIT, 1, 0, 0, f['op_asset_commit'] | 1, f['idle'] | 1, f['idle'] | 1))
     rec_aabort = alloc(struct.pack('<7I', OP_ASSET_ABORT, 1, 0, 0, f['op_asset_abort'] | 1, f['idle'] | 1, f['idle'] | 1))
     rec_astats = alloc(struct.pack('<7I', OP_ASSET_STATS, 1, 0, 0, f['op_asset_stats'] | 1, f['idle'] | 1, f['idle'] | 1))
+    rec_delete = alloc(struct.pack('<7I', OP_LVP_DELETE, 1, 0, 0, f['op_delete'] | 1, f['idle'] | 1, f['idle'] | 1))
+    delete_marker_addr = alloc(DELETE_MARKER_BYTES)
     asset_marker_addr = alloc(ASSET_MARKER_BYTES)
     marker_addr = alloc(MARKER_BYTES)
 
@@ -370,7 +377,8 @@ def _emit(alloc, put, asm_fn) -> tuple[int, dict]:
     eh5: movw r1,#{OP_ASSET_CHUNK}; cmp r0,r1; bne eh6; {c('r0', rec_achunk)}  bx lr;
     eh6: movw r1,#{OP_ASSET_COMMIT};cmp r0,r1; bne eh7; {c('r0', rec_acommit)} bx lr;
     eh7: movw r1,#{OP_ASSET_ABORT}; cmp r0,r1; bne eh8; {c('r0', rec_aabort)} bx lr;
-    eh8: movw r1,#{OP_ASSET_STATS}; cmp r0,r1; bne eh_prev; {c('r0', rec_astats)} bx lr;
+    eh8: movw r1,#{OP_ASSET_STATS}; cmp r0,r1; bne eh9; {c('r0', rec_astats)} bx lr;
+    eh9: movw r1,#{OP_LVP_DELETE};  cmp r0,r1; bne eh_prev; {c('r0', rec_delete)} bx lr;
     eh_prev:
         {c('r1', f['prev_handler'])}
         ldr r1,[r1];
@@ -579,6 +587,39 @@ def _emit(alloc, put, asm_fn) -> tuple[int, dict]:
     pr_resp:
         movs r0,#0; str r0,[sp]; mov r2,r0; mov r3,r0; mov r0,r4; {n(RESPOND)}
         movs r0,#0; add sp,#52; pop {{r4-r11,pc}};
+    '''
+
+    # 0x9FA9 DeleteLvp(folder_le0, folder_le1, num) -> no data phase.
+    # Strictly whitelisted A:\DCIM\<[0-9]{3}[A-Z0-9_]{5}>\LVP_<[0-9]{4}>.JPG, no WL.DEV gate.
+    # Verifies existence first (else 0x2009), closes handle, calls FILE_DELETE, then confirms
+    # removal with read-only FS_OPEN (if still present, closes handle and returns 0x2002).
+    # Stack (48 B + 16 B pushed = 64 B, 8-byte aligned):
+    #   sp+0     RESPOND 5th arg (0)
+    #   sp+8..39 path buffer (32 B, 8-byte aligned)
+    codes['op_delete'] = f'''
+        push {{r4,r5,r6,lr}}; sub sp,#48; mov r4,r1;
+        ldr r0,[r4]; cmp r0,#12; blo dl_bad;
+        subs r0,#12; lsrs r0,r0,#2; cmp r0,#3; blo dl_bad;
+        ldr r0,[r4,#12]; ldr r1,[r4,#16]; ldr r2,[r4,#20];
+        add r3,sp,#8; {call('validate_path')}
+        cmp r0,#1; bne dl_bad;
+        add r0,sp,#8; movs r1,#0; movs r2,#{FS_OPEN_MODE}; {n(FS_OPEN)}
+        mov r5,r0; cmp r5,#0; blt dl_not_found;
+        mov r0,r5; {n(FS_CLOSE)}
+        add r0,sp,#8; {n(FILE_DELETE)}
+        add r0,sp,#8; movs r1,#0; movs r2,#{FS_OPEN_MODE}; {n(FS_OPEN)}
+        mov r5,r0; cmp r5,#0; blt dl_ok;
+        mov r0,r5; {n(FS_CLOSE)}
+        movw r1,#{GENERAL_ERROR}; b dl_resp;
+    dl_ok:
+        movw r1,#{OK}; b dl_resp;
+    dl_not_found:
+        movw r1,#{INVALID_OBJECT_HANDLE}; b dl_resp;
+    dl_bad:
+        movw r1,#{INVALID_PARAMETER};
+    dl_resp:
+        movs r0,#0; str r0,[sp]; mov r2,r0; mov r3,r0; mov r0,r4; {n(RESPOND)}
+        movs r0,#0; add sp,#48; pop {{r4,r5,r6,pc}};
     '''
 
     # --- Whitelisted asset helpers & opcodes (0x9FA3..0x9FA7) ---
@@ -977,13 +1018,16 @@ def _emit(alloc, put, asm_fn) -> tuple[int, dict]:
         flags=LVP_FLAGS,
         marker=MARKER_ASCII.decode('ascii'),
         asset_marker=ASSET_MARKER_ASCII.decode('ascii'),
+        delete_marker=DELETE_MARKER_ASCII.decode('ascii'),
         marker_addr=hex(marker_addr),
         asset_marker_addr=hex(asset_marker_addr),
+        delete_marker_addr=hex(delete_marker_addr),
         state_cell=hex(DEBUG_STATE_CELL),
         ext_handler_offset=hex(S_EXT_HANDLER),
         dev_gate=None,
         read_only=False,
-        lvp_read_only=True,
+        lvp_read_only=False,
+        lvp_delete_supported=True,
         path_whitelist='A:\\DCIM\\<^[0-9]{3}[A-Z0-9_]{5}$>\\LVP_<^[0-9]{4}$>.JPG',
         asset_whitelist=dict(
             lut='A:\\Z30\\LUT\\LUT01..16.YF4',
@@ -1002,6 +1046,7 @@ def _emit(alloc, put, asm_fn) -> tuple[int, dict]:
             asset_commit=hex(OP_ASSET_COMMIT),
             asset_abort=hex(OP_ASSET_ABORT),
             asset_stats=hex(OP_ASSET_STATS),
+            lvp_delete=hex(OP_LVP_DELETE),
         ),
         records=dict(
             caps=hex(rec_caps),
@@ -1013,9 +1058,10 @@ def _emit(alloc, put, asm_fn) -> tuple[int, dict]:
             asset_commit=hex(rec_acommit),
             asset_abort=hex(rec_aabort),
             asset_stats=hex(rec_astats),
+            lvp_delete=hex(rec_delete),
         ),
         functions={k: hex(v | (0 if k in ('prev_handler', 'asset_state', 'asset_hdr_buf') else 1)) for k, v in f.items()},
-        slots_bytes=sum(SIZES.values()) + 9 * 28 + 4096 + len(MARKER_BYTES) + len(ASSET_MARKER_BYTES),
+        slots_bytes=sum(SIZES.values()) + 10 * 28 + 4096 + len(MARKER_BYTES) + len(ASSET_MARKER_BYTES) + len(DELETE_MARKER_BYTES),
         crc32_mode='slicing-by-4-ldm32',
         max_chunk_align=hex(MAX_CHUNK_ALIGN),
         natives=dict(
