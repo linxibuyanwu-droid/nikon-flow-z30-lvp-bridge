@@ -136,3 +136,12 @@ python <repo>\tests\test_lvp_ptp_unicorn.py
 3. 通过 **USB** 依次发送 `0x9FA0 LvpCaps`、`0x9FA2 ProbeLvp`（覆盖有/无 `LVP_nnnn.JPG` 及重号 `+20` 窗口）、`0x9FA1 ReadLvp`（分块下载并与读卡器取出的 `LVP_nnnn.JPG` 比对 SHA-256），同时验证非法 `folder` 返回 `0x201D`。
 4. 通过 **Wi-Fi（PTP/IP TCP 15740）** 重复步骤 3，并确认普通照片与实时取景无断连或降速。
 5. 将 `Z30\WL.LOG`、USB/Wi-Fi 响应码与下载文件 SHA-256 比对结果回传供下一阶段 Android 对接验收。
+
+## 致谢上游项目
+
+感谢以下开源项目与创作者：
+
+- [WonderLantern/wonder-lantern-z30](https://github.com/WonderLantern/wonder-lantern-z30)（上游 `WL.PATCH` 构建与 `EG209020.BIN` 底座生态；MIT / MIT-NC / Community License）
+- [WonderLantern/WonderLantern-z6](https://github.com/WonderLantern/WonderLantern-z6) & [WonderLantern/wonder-lantern-z5](https://github.com/WonderLantern/wonder-lantern-z5)（`.YF4` LUT / 自定义快门音与实况照片 LVP 格式契约参考）
+- [keystone-engine/keystone](https://github.com/keystone-engine/keystone)（GPL-2.0，ARMv7 Thumb-2 汇编）
+- [unicorn-engine/unicorn](https://github.com/unicorn-engine/unicorn)（离线仿真测试框架）
