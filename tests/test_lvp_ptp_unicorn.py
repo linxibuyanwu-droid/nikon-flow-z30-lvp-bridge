@@ -136,6 +136,9 @@ class LvpCamera:
         self.fd_write_fail_status = 0
         self.fd_write_short_cap: int | None = None
         self.file_rename_fail = False
+        self.file_delete_fail = False
+        self.file_delete_silent_keep = False
+        self.file_delete_return_zero = False
         self.obj_open_fail_paths: set[str] = set()
         self.allocations: list[tuple[int, int]] = []
         self.freed: list[int] = []
@@ -200,8 +203,13 @@ class LvpCamera:
         return self.uc.reg_read(reg)
 
     def _cstr(self, addr: int, limit: int = 80) -> str:
-        raw = bytes(self.uc.mem_read(addr, limit)).split(b'\x00', 1)[0]
-        return raw.decode('latin1')
+        out = bytearray()
+        for i in range(limit):
+            b = self.uc.mem_read(addr + i, 1)[0]
+            if b == 0:
+                break
+            out.append(b)
+        return bytes(out).decode('latin1')
 
     def _dispatch_service(self, uc: Uc, address: int, size: int, user) -> None:
         res = self.services[address]()
@@ -305,9 +313,13 @@ class LvpCamera:
     def _file_delete(self) -> int:
         path = self._cstr(self.r(UC_ARM_REG_R0), 64)
         self.file_delete_calls.append(path)
+        if self.file_delete_fail:
+            return 0x0437FFFF
+        if self.file_delete_silent_keep:
+            return cl.SUCCESS
         if path in self.sd_files:
             del self.sd_files[path]
-            return cl.SUCCESS
+            return 0 if self.file_delete_return_zero else cl.SUCCESS
         return 0x0437FFFF
 
     def _file_rename(self) -> int:
@@ -595,7 +607,7 @@ class LvpPtpUnicornTests(unittest.TestCase):
         self.assertEqual(data[:4], b'LVP1')
         self.assertEqual(version, 1)
         self.assertEqual(flags, lvp_ptp.LVP_FLAGS)
-        self.assertEqual(flags, 3)
+        self.assertEqual(flags, 7)
         self.assertEqual(max_chunk, ALIGNED_STOCK_CAP)
         self.assertEqual(max_chunk % 0x80000, 0)
         self.assertEqual(17306112 % 512, 0)
@@ -1466,6 +1478,101 @@ class LvpPtpUnicornTests(unittest.TestCase):
         magic, chunks, nbytes, *_ = struct.unpack('<7I', stats)
         self.assertEqual((magic, chunks, nbytes), (lvp_ptp.ASSET_STATS_MAGIC, 2, len(payload)))
         print('[test_13] slicing-by-4 ldmia32 CRC + aligned 0x180000 caps + 0x9FA8 OK')
+
+    def test_14_delete_lvp_whitelist_and_legacy_upgrade(self):
+        files = {
+            'A:\\DCIM\\100NZ_30\\DSC_1518.JPG': b'DSC_KEEP',
+            'A:\\DCIM\\100NZ_30\\LVP_1518.JPG': b'LVP_DEL_1518',
+            'A:\\DCIM\\100NZ_30\\LVP_1519.JPG': b'LVP_KEEP_1519',
+            'A:\\DCIM\\112NZ_30\\LVP_0042.JPG': b'LVP_DEL_0042',
+        }
+        cam = self._boot_standalone(files)
+        f0, f1 = folder_words(b'100NZ_30')
+
+        # 1. Invalid parameter / whitelist rejections must cause zero FS_OPEN and zero FILE_DELETE.
+        cam.fs_open_calls.clear()
+        cam.file_delete_calls.clear()
+        bad_cases = [
+            [],
+            [f0, f1],
+            [*folder_words(b'..\\..\\Z3'), 1518],
+            [*folder_words(b'100nz_30'), 1518],
+            [*folder_words(b'ABCDE_30'), 1518],
+            [*folder_words(b'100NZ_30'), 10000],
+            [*folder_words(b'100NZ_30'), 0xFFFFFFFF],
+            [*folder_words(b'100/Z_30'), 1518],
+            [*folder_words(b'100NZ_3\x00'), 1518],
+        ]
+        for params in bad_cases:
+            rc, _ = cam.ptp_exec(lvp_ptp.OP_LVP_DELETE, params)
+            self.assertEqual(rc, lvp_ptp.INVALID_PARAMETER, f'params={params}')
+        self.assertEqual(cam.fs_open_calls, [])
+        self.assertEqual(cam.file_delete_calls, [])
+
+        # 2. Missing file -> 0x2009 INVALID_OBJECT_HANDLE, zero FILE_DELETE, no leaked fd.
+        rc, _ = cam.ptp_exec(lvp_ptp.OP_LVP_DELETE, [f0, f1, 1520])
+        self.assertEqual(rc, lvp_ptp.INVALID_OBJECT_HANDLE)
+        self.assertEqual(cam.file_delete_calls, [])
+        self.assertEqual(cam.open_fds, {})
+
+        # 3. FILE_DELETE explicit failure -> 0x2002, file preserved, no leaked fd.
+        cam.file_delete_fail = True
+        rc, _ = cam.ptp_exec(lvp_ptp.OP_LVP_DELETE, [f0, f1, 1518])
+        self.assertEqual(rc, lvp_ptp.GENERAL_ERROR)
+        self.assertIn('A:\\DCIM\\100NZ_30\\LVP_1518.JPG', cam.sd_files)
+        self.assertEqual(cam.open_fds, {})
+        cam.file_delete_fail = False
+
+        # 4. FILE_DELETE silently returns FS_SUCCESS without deleting -> post-delete FS_OPEN catches it.
+        cam.file_delete_silent_keep = True
+        rc, _ = cam.ptp_exec(lvp_ptp.OP_LVP_DELETE, [f0, f1, 1518])
+        self.assertEqual(rc, lvp_ptp.GENERAL_ERROR)
+        self.assertIn('A:\\DCIM\\100NZ_30\\LVP_1518.JPG', cam.sd_files)
+        self.assertEqual(cam.open_fds, {})
+        cam.file_delete_silent_keep = False
+
+        # 5. Valid deletion removes only LVP_1518.JPG; DSC_1518.JPG and LVP_1519.JPG untouched.
+        rc, _ = cam.ptp_exec(lvp_ptp.OP_LVP_DELETE, [f0, f1, 1518])
+        self.assertEqual(rc, lvp_ptp.OK)
+        self.assertNotIn('A:\\DCIM\\100NZ_30\\LVP_1518.JPG', cam.sd_files)
+        self.assertIn('A:\\DCIM\\100NZ_30\\DSC_1518.JPG', cam.sd_files)
+        self.assertIn('A:\\DCIM\\100NZ_30\\LVP_1519.JPG', cam.sd_files)
+        self.assertEqual(cam.open_fds, {})
+        # Probe confirms 1518 is gone while 1519 remains.
+        rc, probe = cam.ptp_exec(lvp_ptp.OP_LVP_PROBE, [f0, f1, 1518, 2])
+        self.assertEqual(rc, lvp_ptp.OK)
+        self.assertEqual(struct.unpack('<3I', probe), (1, 1519, len(b'LVP_KEEP_1519')))
+        # Deleting again returns 0x2009.
+        rc, _ = cam.ptp_exec(lvp_ptp.OP_LVP_DELETE, [f0, f1, 1518])
+        self.assertEqual(rc, lvp_ptp.INVALID_OBJECT_HANDLE)
+
+        # 6. Firmware returning 0 from FILE_DELETE still passes post-delete FS_OPEN confirmation.
+        cam.file_delete_return_zero = True
+        g0, g1 = folder_words(b'112NZ_30')
+        rc, _ = cam.ptp_exec(lvp_ptp.OP_LVP_DELETE, [g0, g1, 42])
+        self.assertEqual(rc, lvp_ptp.OK)
+        self.assertNotIn('A:\\DCIM\\112NZ_30\\LVP_0042.JPG', cam.sd_files)
+        self.assertEqual(cam.open_fds, {})
+
+        # 7. Upgrading a legacy NFLOWLVP1-only WL.PATCH adds NFLOWLVPDEL1 cleanly & rejects re-injection.
+        import inject_wl_patch as inj
+        from z30_extensions import card
+        legacy_path = PROJECT_DIR / 'output' / 'Z30' / 'WL.PATCH'
+        if legacy_path.is_file():
+            legacy_blob = legacy_path.read_bytes()
+            legacy_parsed = card.parse(legacy_blob)
+            if lvp_ptp.MARKER_ASCII in legacy_parsed.tail and lvp_ptp.DELETE_MARKER_ASCII not in legacy_parsed.tail:
+                upgraded, report = inj.inject_bytes(
+                    legacy_blob,
+                    expected_resident_id=legacy_parsed.resident_id,
+                    verify_card_parse=card.parse,
+                )
+                self.assertTrue(report['upgraded_from_legacy'])
+                self.assertTrue(report['card_parse_verified'])
+                self.assertIn(lvp_ptp.DELETE_MARKER_ASCII, upgraded)
+                with self.assertRaises(inj.AlreadyInjectedError):
+                    inj.inject_bytes(upgraded, expected_resident_id=legacy_parsed.resident_id)
+        print('[test_14] 0x9FA9 DeleteLvp whitelist/errors/verify/legacy-upgrade OK')
 
 
 if __name__ == '__main__':
